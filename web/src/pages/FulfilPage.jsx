@@ -62,7 +62,10 @@ export default function FulfilPage() {
     try {
       const r = await api("/api/invoices/consolidate", { method: "POST" });
       await load();
-      alert("Invoiced:\n" + r.invoices.map(i => `${i.ref} → ${i.customerName} — AED ${fmt(i.total)}`).join("\n"));
+      alert("Invoiced:\n" + r.invoices.map(i => `${i.ref} → ${i.customerName} — AED ${fmt(i.total)}`).join("\n")
+        + ((r.failed || []).length
+          ? "\n\nNot invoiced (ERP error — the DOs stay pending):\n" + r.failed.map(f => `${f.customerName}: ${f.error}`).join("\n")
+          : ""));
     } catch (e) { alert(e.message); } finally { setBusy(false); }
   }
 

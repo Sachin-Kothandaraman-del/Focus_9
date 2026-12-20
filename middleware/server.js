@@ -1072,6 +1072,7 @@ app.post("/api/invoices/consolidate", requireAuth("store"), wrap(async (req, res
   const byCust = {};
   pend.forEach(d => { (byCust[d.customer] = byCust[d.customer] || []).push(d); });
   const created = [];
+  const failed = [];
   for (const [cid, dns] of Object.entries(byCust)) {
     const ref = "INV" + (await store.nextSeq("inv"));
     const inv = {
@@ -1079,11 +1080,21 @@ app.post("/api/invoices/consolidate", requireAuth("store"), wrap(async (req, res
       dns: dns.map(d => d.ref), lines: dns.flatMap(d => d.lines),
       total: round2(dns.reduce((s, d) => s + d.total, 0))
     };
-    await safeCall("postInvoice", inv);
+    const r = await safeCall("postInvoice", inv);
+    if (!r || r.error) {
+      // Leave the DOs pending so the next consolidation picks them up again.
+      failed.push({ customer: cid, customerName: inv.customerName, dns: inv.dns, error: r?.error || "Unknown ERP error" });
+      continue;
+    }
     for (const d of dns) await store.updateErpDoc("dn", d.ref, { invoiced: true });
     created.push(inv);
   }
-  res.json({ invoices: created });
+  if (!created.length)
+    return res.status(502).json({
+      error: `No invoice was created in ERP — the delivery notes stay pending. ${failed.map(f => `${f.customerName}: ${f.error}`).join("; ")}`,
+      failed
+    });
+  res.json({ invoices: created, failed });
 }));
 
 /* ══════════════════ INVENTORY (Store module) ══════════════════ */

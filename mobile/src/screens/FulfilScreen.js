@@ -36,7 +36,10 @@ export default function FulfilScreen({ navigation }) {
     try {
       const r = await api("/api/invoices/consolidate", { method: "POST" });
       await loadAll();
-      Alert.alert("Invoiced", r.invoices.map(i => `${i.ref} → AED ${fmt(i.total)}`).join("\n"));
+      Alert.alert("Invoiced", r.invoices.map(i => `${i.ref} → AED ${fmt(i.total)}`).join("\n")
+        + ((r.failed || []).length
+          ? "\n\nNot invoiced (ERP error — the DOs stay pending):\n" + r.failed.map(f => `${f.customerName}: ${f.error}`).join("\n")
+          : ""));
     } catch (e) { Alert.alert("Failed", e.message); } finally { setBusy(false); }
   }
   async function resaveAll() {
