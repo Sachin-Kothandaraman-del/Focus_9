@@ -67,7 +67,9 @@ copy .env.example .env
 Edit `.env`:
 - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` — from step 1 (or leave empty for demo mode)
 - `ADMIN_EMAILS=sachdukr@gmail.com` — sign up with this e-mail to become the **active admin automatically** (bootstrap)
-- `JWT_SECRET` — any long random string
+- `JWT_SECRET` — any long random string. **Required** when deployed (Vercel / production / Supabase mode): the middleware refuses to start without it. Locally it may be left empty (a random secret is used per run).
+- `CORS_ORIGINS` — optional, comma-separated web addresses allowed to call the API from a browser. Default: `https://prosafe-ega-web.vercel.app`, `http://localhost:5173`. The mobile app is not affected.
+- `CRON_SECRET` — optional, enables `GET /api/cron/sweep` (Vercel Cron runs it daily via `vercel.json`; send `Authorization: Bearer <CRON_SECRET>`). Expired carts and approvals are also released before every request.
 
 ```bash
 npm start          # → http://localhost:4000  (log line shows storage/auth/erp modes)

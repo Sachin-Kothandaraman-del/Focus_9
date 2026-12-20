@@ -124,7 +124,13 @@ module.exports = {
     else d.carts[userId] = cart;
     persist();
   },
-  async allCarts() { return loadSync().carts; },
+  async allCarts() { return { ...loadSync().carts }; },
+  async takeCart(userId) {
+    const d = loadSync();
+    const cart = d.carts[userId] || null;
+    if (cart) { delete d.carts[userId]; persist(); }
+    return cart;
+  },
 
   /* ---------- notifications ---------- */
   async addNotification(userId, msg) {
@@ -191,6 +197,13 @@ module.exports = {
   async createOrder(o) { loadSync().orders.unshift(o); persist(); return o; },
   async getOrder(ref) { return loadSync().orders.find(o => o.ref === ref) || null; },
   async listOrders() { return loadSync().orders; },
+  async claimOrder(ref, from, to) {
+    const o = loadSync().orders.find(x => x.ref === ref);
+    if (!o || o.status !== from) return null;
+    o.status = to;
+    persist();
+    return o;
+  },
   async saveOrder(o) {
     const d = loadSync();
     const ix = d.orders.findIndex(x => x.ref === o.ref);

@@ -29,13 +29,23 @@ const cors = require("cors");
 const store = require("./store");
 const authsvc = require("./auth");
 const { safeCall } = require("./erp");
+const { loginLimiter, signupLimiter, lookupLimiter } = require("./ratelimit");
 /* Real product photos (data URIs) keyed by item code. Kept in code rather than
    in the database so master data stays small; see tools/build-item-images.py. */
 const ITEM_IMAGES = require("./store/item-images");
 const imgOf = item => (item && (item.img || ITEM_IMAGES[item.code])) || null;
 
 const app = express();
-app.use(cors());
+
+/* CORS: only the PROSAFE portal (and local development) may call the API from
+   a browser. The mobile app and server-to-server calls send no Origin header
+   and are not affected. Override the list with CORS_ORIGINS (comma-separated). */
+const CORS_ORIGINS = (process.env.CORS_ORIGINS ||
+  "https://prosafe-ega-web.vercel.app,http://localhost:5173,http://127.0.0.1:5173")
+  .split(",").map(s => s.trim().replace(/\/$/, "")).filter(Boolean);
+app.use(cors({
+  origin: (origin, cb) => cb(null, !origin || CORS_ORIGINS.includes(origin))
+}));
 app.use(express.json());
 
 const PORT = process.env.PORT || 4000;
@@ -173,24 +183,38 @@ async function stockTransfer({ from, to, lines, order, reason, by }) {
 }
 
 /* ══════════════════ sweeps: cart expiry (10 min) + approval expiry (3 days) ══════════════════ */
-let lastSweep = 0;
-async function sweepAll() {
-  if (Date.now() - lastSweep < 15000) return;
-  lastSweep = Date.now();
-  await sweepCarts();
-  await sweepApprovals();
+/* The sweeps run (a) before handling requests — carts at most every 5 s and
+   approvals every 60 s per server instance — so anyone looking at stock or
+   approvals always sees expired holds released first; and (b) from the
+   scheduled /api/cron/sweep endpoint, so deadlines are also processed when
+   nobody is using the app. On serverless hosting several instances can sweep
+   at the same moment, so every expiry is CLAIMED atomically first (takeCart /
+   claimOrder): only the instance that wins the claim releases the stock, so
+   stock and allocations are never credited twice. */
+let lastCartSweep = 0, lastApprovalSweep = 0;
+async function sweepAll(force = false) {
+  const now = Date.now();
+  if (force || now - lastCartSweep >= 5000) { lastCartSweep = now; await sweepCarts(); }
+  if (force || now - lastApprovalSweep >= 60000) { lastApprovalSweep = now; await sweepApprovals(); }
 }
 
 async function sweepCarts() {
   const carts = await store.allCarts();
-  for (const [userId, cart] of Object.entries(carts || {})) {
-    if (!cart.startedAt || Date.now() - Date.parse(cart.startedAt) < CART_WINDOW_MIN * 60000) continue;
+  for (const [userId, seen] of Object.entries(carts || {})) {
+    if (!seen.startedAt || Date.now() - Date.parse(seen.startedAt) < CART_WINDOW_MIN * 60000) continue;
+    // Claim: remove the cart and get back exactly what was removed. If another
+    // instance already took it, there is nothing to release here.
+    const cart = await store.takeCart(userId);
+    if (!cart) continue;
+    if (!cart.startedAt || Date.now() - Date.parse(cart.startedAt) < CART_WINDOW_MIN * 60000) {
+      await store.saveCart(userId, cart);       // replaced by a fresh cart meanwhile — put it back
+      continue;
+    }
     const release = {};
     for (const l of cart.lines) {
       if (l.reservedQty > 0) release[l.code] = (release[l.code] || 0) + l.reservedQty;
     }
     for (const [code, qty] of Object.entries(release)) await store.adjustStock(cart.fromStore, code, qty);
-    await store.saveCart(userId, null);
     await store.addNotification(userId,
       `Your shopping cart expired (${CART_WINDOW_MIN}-minute limit). The picked quantities were released back to the Main store — please shop again.`);
     await store.erpLog(`Cart of user ${userId} expired after ${CART_WINDOW_MIN} min — reserved stock released to ${cart.fromStore}`);
@@ -199,11 +223,15 @@ async function sweepCarts() {
 
 async function sweepApprovals() {
   const orders = await store.listOrders();
-  for (const o of orders) {
-    if (o.status !== "pending_approval") continue;
-    const deadline = o.approvalDeadline ? Date.parse(o.approvalDeadline)
-      : Date.parse(o.createdAt) + APPROVAL_WINDOW_DAYS * 86400000;
+  for (const seen of orders) {
+    if (seen.status !== "pending_approval") continue;
+    const deadline = seen.approvalDeadline ? Date.parse(seen.approvalDeadline)
+      : Date.parse(seen.createdAt) + APPROVAL_WINDOW_DAYS * 86400000;
     if (Date.now() < deadline) continue;
+    // Claim: switch the status only if it is still pending_approval, so the
+    // order is cancelled (and credited back) by exactly one instance.
+    const o = await store.claimOrder(seen.ref, "pending_approval", "cancelled");
+    if (!o) continue;
     await releaseOrder(o, { cancelUndelivered: true });
     o.status = "cancelled";
     o.history.push({ at: nowIso(), ev: `Auto-cancelled — the ${APPROVAL_WINDOW_DAYS}-day approval window expired; quantities credited back to the Main store and price list` });
@@ -283,7 +311,7 @@ function orderDTO(o) {
 /* SRS2 registration screen: the employee types Employee ID + Mobile Phone and
    the rest of the form is filled in from the Employee Master. Two data points
    must match; if they do not, registration is refused. */
-app.post("/api/auth/employee-lookup", wrap(async (req, res) => {
+app.post("/api/auth/employee-lookup", lookupLimiter, wrap(async (req, res) => {
   const { empId, phone } = req.body || {};
   const emp = await authsvc.matchEmployee({ empId, phone });
   const m = await masters();
@@ -304,7 +332,7 @@ app.post("/api/auth/employee-lookup", wrap(async (req, res) => {
   });
 }));
 
-app.post("/api/auth/signup", wrap(async (req, res) => {
+app.post("/api/auth/signup", signupLimiter, wrap(async (req, res) => {
   const { profile, session, pendingActivation } = await authsvc.signup(req.body || {});
   res.status(201).json({
     user: pub(profile),
@@ -318,7 +346,7 @@ app.post("/api/auth/signup", wrap(async (req, res) => {
   });
 }));
 
-app.post("/api/auth/login", wrap(async (req, res) => {
+app.post("/api/auth/login", loginLimiter, wrap(async (req, res) => {
   const { profile, session } = await authsvc.login(req.body || {});
   const m = await masters();
   res.json({
@@ -1312,6 +1340,17 @@ app.get("/api/erp/documents", requireAuth("store"), wrap(async (req, res) => {
 
 app.get("/api/health", wrap(async (req, res) => {
   res.json({ ok: true, version: "v3-srs2", storage: store.mode, auth: authsvc.SUPA ? "supabase" : "local-demo", erp: process.env.ERP_PROVIDER || "focus9-stub" });
+}));
+
+/* Scheduled sweep (Vercel Cron or any external scheduler). Vercel Cron sends
+   "Authorization: Bearer <CRON_SECRET>" when CRON_SECRET is set on the project.
+   Disabled unless CRON_SECRET is configured. */
+app.get("/api/cron/sweep", wrap(async (req, res) => {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) return res.status(503).json({ error: "CRON_SECRET is not configured" });
+  if ((req.headers.authorization || "") !== `Bearer ${secret}`) return res.status(401).json({ error: "Unauthorized" });
+  await sweepAll(true);
+  res.json({ ok: true, at: nowIso() });
 }));
 
 /* ══════════════════ boot ══════════════════ */

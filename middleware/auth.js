@@ -8,8 +8,26 @@
 const jwt = require("jsonwebtoken");
 const store = require("./store");
 
-const SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
 const SUPA = !!(process.env.SUPABASE_URL && process.env.SUPABASE_ANON_KEY);
+
+/* Secret that signs local-mode log-in tokens. There is deliberately no
+   well-known fallback: anybody who knew it could forge a token for any user.
+   - Deployed (Vercel, NODE_ENV=production, or Supabase mode): JWT_SECRET is
+     required and the server refuses to start without it.
+   - Local development: a random secret is generated for this run (sign in
+     again after a restart). */
+const WEAK_SECRETS = new Set(["dev-secret-change-me", "changeme", "secret", "change-me"]);
+const DEPLOYED = !!process.env.VERCEL || process.env.NODE_ENV === "production" || SUPA;
+const SECRET = (() => {
+  const s = String(process.env.JWT_SECRET || "").trim();
+  if (s && WEAK_SECRETS.has(s.toLowerCase()))
+    throw new Error("JWT_SECRET is set to a well-known placeholder value — set a long random string.");
+  if (s) return s;
+  if (DEPLOYED)
+    throw new Error("JWT_SECRET is not set — refusing to start. Set a long random string in the environment.");
+  console.warn("JWT_SECRET not set — using a random secret for this local run (sign in again after a restart).");
+  return require("crypto").randomBytes(32).toString("hex");
+})();
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
 const LOCAL_DEMO_PASSWORD = "prosafe1";
 const MIN_PASSWORD = 6;               // SRS2 registration screen: minimum 6 characters

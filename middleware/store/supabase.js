@@ -107,6 +107,11 @@ module.exports = {
     else
       ok(await client().from("carts").upsert({ user_id: userId, data: cart, updated_at: new Date().toISOString() }));
   },
+  /** Atomically remove a cart and return what was removed (null if it was already gone). */
+  async takeCart(userId) {
+    const rows = ok(await client().from("carts").delete().eq("user_id", userId).select("data"));
+    return rows && rows.length ? rows[0].data : null;
+  },
   async allCarts() {
     const rows = ok(await client().from("carts").select("user_id, data"));
     const out = {};
@@ -179,6 +184,12 @@ module.exports = {
   },
   async listOrders() {
     return ok(await client().from("orders").select("data").order("created_at", { ascending: false })).map(r => r.data);
+  },
+  /** Switch an order's status only if it is still `from`; returns the order (status set to `to`) or null. */
+  async claimOrder(ref, from, to) {
+    const rows = ok(await client().from("orders").update({ status: to }).eq("ref", ref).eq("status", from).select("data"));
+    if (!rows || !rows.length) return null;
+    return { ...rows[0].data, status: to };
   },
   async saveOrder(o) {
     ok(await client().from("orders").update({ data: o, status: o.status }).eq("ref", o.ref));
